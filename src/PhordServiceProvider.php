@@ -3,12 +3,14 @@
 namespace Phord\Laravel;
 
 use Illuminate\Foundation\AliasLoader;
+use Illuminate\Routing\ResponseFactory;
 use Illuminate\Support\ServiceProvider;
 use Phord\Cache;
 use Phord\Channel;
 use Phord\Laravel\Cache\PhordStore;
 use Phord\Laravel\Facades\BeamSupervisor as BeamSupervisorFacade;
 use Phord\Laravel\Facades\Phord as PhordFacade;
+use Phord\Laravel\Http\PhordFileResponse;
 use Phord\Laravel\Queue\PhordConnector;
 use Phord\Process\BeamSupervisor;
 
@@ -50,6 +52,13 @@ class PhordServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        // response()->phordFile() / phordDownload(): file responses the front
+        // sends itself under the worker backend (PhordFileResponse, #46).
+        if (! ResponseFactory::hasMacro('phordFile')) {
+            ResponseFactory::macro('phordFile', fn ($file, array $headers = []) => PhordFileResponse::file($file, $headers));
+            ResponseFactory::macro('phordDownload', fn ($file, ?string $name = null, array $headers = [], string $disposition = 'attachment') => PhordFileResponse::download($file, $name, $headers, $disposition));
+        }
+
         // Global `Phord` alias so app code can call `\Phord::cache()` without a `use`.
         if (! class_exists('Phord', false)) {
             AliasLoader::getInstance()->alias('Phord', PhordFacade::class);

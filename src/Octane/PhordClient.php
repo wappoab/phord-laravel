@@ -7,8 +7,12 @@ use Illuminate\Http\Request;
 use Laravel\Octane\Contracts\Client;
 use Laravel\Octane\OctaneResponse;
 use Laravel\Octane\RequestContext;
+use Phord\Laravel\Http\PhordFileResponse;
 use Phord\Worker\Connection;
+use Phord\Worker\ServerParams;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\FileBag;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
@@ -42,21 +46,13 @@ class PhordClient implements Client
         $headers = $data['headers'] ?? [];
         $body = $data['body'] ?? '';
 
-        // Expose incoming headers as $_SERVER HTTP_* vars so the framework
-        // (host detection, content negotiation, etc.) sees them.
-        $server = [];
-        $contentType = '';
-        foreach ($headers as $name => $value) {
-            $value = is_array($value) ? implode(', ', $value) : $value;
-            $server['HTTP_' . strtoupper(str_replace('-', '_', $name))] = $value;
-
-            if (strtolower($name) === 'content-type') {
-                $server['CONTENT_TYPE'] = $value;
-                $contentType = $value;
-            } elseif (strtolower($name) === 'content-length') {
-                $server['CONTENT_LENGTH'] = $value;
-            }
-        }
+        // Headers as $_SERVER HTTP_* vars (host detection, content negotiation,
+        // etc.), plus the connection facts Elixir sends alongside them —
+        // REMOTE_ADDR/REMOTE_PORT (the real TCP peer, so $request->ip() and
+        // TrustProxies work), SERVER_PORT and HTTPS. The uri is a bare request
+        // target, so Request::create keeps these instead of its defaults.
+        $server = ServerParams::fromHeader($data);
+        $contentType = $server['CONTENT_TYPE'] ?? '';
 
         // Symfony's Request::create does NOT parse a body passed as raw content
         // into the request bag. Parse the two body formats ourselves:
@@ -80,7 +76,11 @@ class PhordClient implements Client
         // (sessions/auth break entirely).
         $cookies = $this->parseCookies($headers['cookie'] ?? '');
 
-        $request = Request::create($uri, $method, $parameters, $cookies, $files, $server, $body);
+        $request = Request::create($uri, $method, $parameters, $cookies, [], $server, $body);
+
+        if ($files !== []) {
+            $this->installFiles($request->files, $files);
+        }
 
         // For multipart, Symfony routes $parameters to the query bag, so push the
         // parsed fields explicitly into the request (POST) bag.
@@ -89,6 +89,27 @@ class PhordClient implements Client
         }
 
         return [$request, $context];
+    }
+
+    /**
+     * Put the parsed uploads into the request's FileBag as they are.
+     *
+     * MultipartParser already returns what php-fpm's Request::capture() ends up
+     * with (FileBag's conversion of $_FILES plus Laravel's filterFiles()): a
+     * tree of UploadedFile objects. Passing it through FileBag's constructor or
+     * add() would run convertFileInformation() again, which takes any array
+     * whose keys are exactly PHP's $_FILES keys (error, name, size, tmp_name,
+     * type[, full_path]) for raw $_FILES data. User-chosen field names
+     * (x[name], x[type], x[tmp_name], x[error], x[size]) produce such an array,
+     * and converting it throws a TypeError. So the tree is written straight
+     * into the bag's parameters; replacing $request->files instead is
+     * deprecated since Symfony 8.1.
+     */
+    private function installFiles(FileBag $bag, array $files): void
+    {
+        (function (array $files): void {
+            $this->parameters = $files;
+        })->call($bag, $files);
     }
 
     /**
@@ -120,6 +141,20 @@ class PhordClient implements Client
     {
         $response = $octaneResponse->response;
 
+        // A PhordFileResponse under one of the front's roots: hand the file to
+        // the front (x-phord-sendfile) instead of reading it into a frame.
+        if (($path = PhordFileResponse::offloadPath($response)) !== null) {
+            $this->connection->writeResponse(...self::offloaded($response, $path));
+
+            return;
+        }
+
+        // Only an offloaded PhordFileResponse may carry x-phord-sendfile. A copy
+        // the app set itself (a route that proxies an upstream and copies its
+        // headers, say) would let whoever wrote it make the front send any file
+        // under the roots: drop it, every copy, whatever its case.
+        $response->headers->remove(PhordFileResponse::HEADER);
+
         if ($response instanceof StreamedResponse || $response instanceof BinaryFileResponse) {
             // For file downloads and streamed responses, getContent() is empty —
             // the body is produced by sendContent(). Buffer it into one frame.
@@ -139,6 +174,28 @@ class PhordClient implements Client
         }
 
         $this->connection->writeResponse($response->getStatusCode(), $response->headers->all(), $content);
+    }
+
+    /**
+     * The status and headers that hand $path to the front, with an empty body.
+     * The front answers Range requests itself, so a range Symfony already
+     * prepared (206 / 416, Content-Range) is undone and the front sees the
+     * request's Range header instead; Content-Length is the front's to set.
+     *
+     * @return array{0: int, 1: array<string, list<string|null>>, 2: string}
+     */
+    public static function offloaded(Response $response, string $path): array
+    {
+        $status = $response->getStatusCode();
+        if ($status === 206 || $status === 416) {
+            $status = 200;
+        }
+
+        $headers = $response->headers->all();
+        unset($headers['content-length'], $headers['content-range'], $headers['transfer-encoding'], $headers['accept-ranges']);
+        $headers[PhordFileResponse::HEADER] = [$path];
+
+        return [$status, $headers, ''];
     }
 
     /**

@@ -10,6 +10,7 @@ use Laravel\Octane\Listeners\FlushTemporaryContainerInstances;
 use Laravel\Octane\RequestContext;
 use Laravel\Octane\Worker;
 use Phord\Worker\Connection;
+use Symfony\Component\HttpFoundation\Exception\RequestExceptionInterface;
 use Throwable;
 
 /**
@@ -40,11 +41,26 @@ use Throwable;
  * below turns that silent-leak case into a loud fail-closed boot error: do NOT
  * trim `octane.listeners`; remove `config/octane.php` to fall back to safe
  * defaults.
+ *
+ * ## Lifecycle events
+ *
+ * Fired: WorkerStarting (boot), RequestReceived / RequestHandled /
+ * RequestTerminated (each request) and WorkerStopping (when Elixir closes the
+ * socket on a clean stop: recycle, restart, shutdown). A worker that is killed
+ * (crash, request timeout, or one that does not exit within
+ * PHORD_WORKER_STOP_GRACE_MS of the socket closing) gets no WorkerStopping.
+ *
+ * Not fired: TickReceived / TickTerminated and TaskReceived / TaskTerminated.
+ * In Octane only the Swoole server dispatches them (its once-a-second tick timer
+ * and its task workers for Octane::concurrently); the FrankenPHP and RoadRunner
+ * runtimes do not fire them either. Flush in RequestTerminated or WorkerStopping.
  */
 class WorkerRuntime
 {
     public static function run(string $basePath, string $socketPath): void
     {
+        self::markNotRunningInConsole();
+
         try {
             $connection = Connection::connect($socketPath);
         } catch (Throwable $e) {
@@ -85,18 +101,88 @@ class WorkerRuntime
         $connection->sendReady();
         fwrite(STDERR, "Phord Laravel worker booted\n");
 
-        while (($data = $connection->readRequest()) !== null) {
-            // marshalRequest builds the Illuminate request; Worker::handle dispatches
-            // it and invokes PhordClient::respond (or ::error) to write the response.
-            [$request, $context] = $client->marshalRequest(new RequestContext($data));
+        try {
+            while (($data = $connection->readRequest()) !== null) {
+                // marshalRequest builds the Illuminate request; Worker::handle dispatches
+                // it and invokes PhordClient::respond (or ::error) to write the response.
+                try {
+                    try {
+                        [$request, $context] = $client->marshalRequest(new RequestContext($data));
+                    } catch (Throwable $e) {
+                        // A request we cannot even build (malformed URI, body, ...)
+                        // must not take the worker down: answer it and carry on.
+                        // `continue` runs the inner finally (cleanup) but not the
+                        // outer one: there is no request to terminate.
+                        self::respondToMarshalFailure($connection, $e);
 
+                        continue;
+                    }
+
+                    $worker->handle($request, $context);
+                } finally {
+                    // Remove any temp files created for uploaded files (no SAPI to do it),
+                    // also when marshalling failed half-way through the upload parse.
+                    MultipartParser::cleanup();
+                }
+            }
+        } finally {
+            // readRequest() returning null is the clean-shutdown signal: Elixir
+            // closed the socket (recycle, restart, app shutdown) and waits for us
+            // to exit before it signals the process. Dispatch WorkerStopping so
+            // listeners can flush buffers and close handles. It sits in a
+            // `finally` so it also runs when the loop dies on an exception (a
+            // broken frame, a socket error), as in Octane's FrankenPHP and
+            // RoadRunner workers. A listener that throws is reported here
+            // rather than thrown, so it cannot mask an exception that ended
+            // the loop.
             try {
-                $worker->handle($request, $context);
-            } finally {
-                // Remove any temp files created for uploaded files (no SAPI to do it).
-                MultipartParser::cleanup();
+                $worker->terminate();
+            } catch (Throwable $e) {
+                fwrite(STDERR, sprintf(
+                    "Phord worker: WorkerStopping listener failed: %s: %s in %s:%d\n",
+                    $e::class, $e->getMessage(), $e->getFile(), $e->getLine()
+                ));
             }
         }
+    }
+
+    /**
+     * Answer a request that could not be marshalled into an Illuminate request:
+     * 400 for what Symfony flags as a bad request (e.g. an invalid URI), 500
+     * otherwise. Logged to stderr; the exception text is not sent to the client.
+     */
+    private static function respondToMarshalFailure(Connection $connection, Throwable $e): void
+    {
+        fwrite(STDERR, 'Phord worker could not marshal a request: ' . $e::class . ': ' . $e->getMessage() . "\n");
+
+        $status = $e instanceof RequestExceptionInterface ? 400 : 500;
+        $text = $status === 400 ? 'Bad Request' : 'Internal Server Error';
+
+        $connection->writeResponse($status, ['content-type' => ['text/plain; charset=UTF-8']], $text);
+    }
+
+    /**
+     * Tell Laravel this process serves HTTP, so `runningInConsole()` is false.
+     *
+     * The worker runs under the CLI SAPI, and `Application::runningInConsole()`
+     * falls back to `PHP_SAPI === 'cli'` unless APP_RUNNING_IN_CONSOLE is set.
+     * Octane's own workers set it in `vendor/laravel/octane/bin/bootstrap.php`;
+     * we set it here for the same reason. It must happen before the application
+     * is created: the result is cached on the app (`isRunningInConsole`) and
+     * the per-request sandbox is a clone of it, so it holds for every request.
+     *
+     * `$_SERVER` is set as well because Laravel's env repository reads it
+     * before `$_ENV`. The value is boolean false, as in Octane: dotenv reads it
+     * as "false", and Symfony Process drops false-valued vars, so artisan
+     * commands spawned from a request still run as console.
+     *
+     * The queue worker (Phord\Laravel\Queue\WorkerRuntime) runs jobs with
+     * console semantics, like `queue:work`, and does not call this.
+     */
+    public static function markNotRunningInConsole(): void
+    {
+        $_ENV['APP_RUNNING_IN_CONSOLE'] = false;
+        $_SERVER['APP_RUNNING_IN_CONSOLE'] = false;
     }
 
     /**
