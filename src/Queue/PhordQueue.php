@@ -99,13 +99,12 @@ class PhordQueue extends Queue implements QueueContract
     {
         // Real delay now: seconds until the job becomes runnable (available_at),
         // measured when the push happens. Deferred past commit like push().
-        // Unlike Laravel's DatabaseQueue/RedisQueue, $delay is NOT passed to
-        // createPayload(), so payload['delay'] (Job::backoff()'s fallback) is
-        // not stamped: a known divergence, documented in
-        // docs/design-records/queue-retry-semantics.md.
+        // $delay goes to createPayload() as in Laravel's DatabaseQueue/RedisQueue,
+        // which stamps payload['delay'] (seconds): Job::backoff()'s fallback
+        // when the job has no $backoff (see retryConfigFromPayload).
         return $this->enqueueUsing(
             $job,
-            $this->createPayload($job, $this->getQueue($queue), $data),
+            $this->createPayload($job, $this->getQueue($queue), $data, $delay),
             $queue,
             $delay,
             fn ($payload, $queue, $delay) => $this->pushRaw(
@@ -209,15 +208,23 @@ class PhordQueue extends Queue implements QueueContract
      * `max_attempts`: null when the job set no tries (Phord applies its default);
      * 0 is preserved and means UNLIMITED, exactly as Laravel (`maxTries === 0`).
      *
+     * `backoff`: the job's `$backoff`, else a non-zero dispatch delay later()
+     * stamped as `payload['delay']`, else null (Phord applies its default). This
+     * is Laravel's `Job::backoff()`: `payload['backoff'] ?? payload['delay']`;
+     * a zero delay acts as none, since Laravel's default backoff is also 0.
+     *
      * @return array{max_attempts: int|null, backoff: string|null, max_exceptions: int|null, retry_until: int|null}
      */
     protected function retryConfigFromPayload($payload): array
     {
         $p = is_string($payload) ? (json_decode($payload, true) ?: []) : [];
+        // A zero delay counts as no delay here (Laravel's default backoff is 0
+        // too), so Phord's exponential default still guards against retry storms.
+        $backoff = $p['backoff'] ?? (($p['delay'] ?? null) ?: null);
 
         return [
             'max_attempts' => isset($p['maxTries']) && $p['maxTries'] !== null ? (int) $p['maxTries'] : null,
-            'backoff' => isset($p['backoff']) && $p['backoff'] !== null ? (string) $p['backoff'] : null,
+            'backoff' => $backoff !== null ? (string) $backoff : null,
             'max_exceptions' => isset($p['maxExceptions']) && $p['maxExceptions'] !== null ? (int) $p['maxExceptions'] : null,
             'retry_until' => isset($p['retryUntil']) && $p['retryUntil'] !== null ? (int) $p['retryUntil'] : null,
         ];
