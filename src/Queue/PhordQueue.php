@@ -118,6 +118,45 @@ class PhordQueue extends Queue implements QueueContract
         );
     }
 
+    /**
+     * Push several jobs (Bus::batch, Batch::add, Queue::bulk). The inherited
+     * Queue::bulk() calls push() for every job and so drops each job's delay;
+     * like Laravel's RedisQueue::bulk(), a job with a delay goes through later()
+     * instead (issue #70). Both paths go through enqueueUsing(), so after_commit
+     * and the JobQueueing/JobQueued events apply per job, as for a single dispatch.
+     */
+    public function bulk($jobs, $data = '', $queue = null)
+    {
+        foreach ((array) $jobs as $job) {
+            $delay = $this->bulkJobDelay($job);
+
+            if (isset($delay)) {
+                $this->later($delay, $job, $data, $queue);
+            } else {
+                $this->push($job, $data, $queue);
+            }
+        }
+    }
+
+    /**
+     * A bulk-pushed job's delay: its `$delay`, else its #[Delay] attribute,
+     * read as newer Laravel's own bulk() and Bus\Dispatcher do. Laravel versions
+     * without queue attributes (the base Queue has no getAttributeValue(), or
+     * there is no Delay attribute) only have the `$delay` property.
+     */
+    protected function bulkJobDelay($job): mixed
+    {
+        if (! is_object($job)) {
+            return null;
+        }
+
+        if (method_exists($this, 'getAttributeValue') && class_exists(\Illuminate\Queue\Attributes\Delay::class)) {
+            return $this->getAttributeValue($job, \Illuminate\Queue\Attributes\Delay::class, 'delay');
+        }
+
+        return $job->delay ?? null;
+    }
+
     public function pop($queue = null)
     {
         return null;
