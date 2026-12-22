@@ -2,14 +2,17 @@
 
 namespace Phord\Laravel;
 
+use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Foundation\AliasLoader;
 use Illuminate\Routing\ResponseFactory;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Octane\Events\RequestTerminated;
 use Phord\Cache;
 use Phord\Channel;
 use Phord\Laravel\Cache\PhordStore;
 use Phord\Laravel\Facades\BeamSupervisor as BeamSupervisorFacade;
 use Phord\Laravel\Facades\Phord as PhordFacade;
+use Phord\Laravel\Http\BufferQueuePushes;
 use Phord\Laravel\Http\PhordFileResponse;
 use Phord\Laravel\Queue\PhordConnector;
 use Phord\Process\BeamSupervisor;
@@ -46,12 +49,17 @@ class PhordServiceProvider extends ServiceProvider
 
         // Register the `phord` queue connector the same way (Octane-safe).
         $this->app->resolving('queue', function ($queueManager, $app) {
-            $queueManager->addConnector('phord', fn () => new PhordConnector($app->make(Channel::class)));
+            $queueManager->addConnector('phord', fn () => new PhordConnector(
+                $app->make(Channel::class),
+                $app->make('phord')->pushBuffer()
+            ));
         });
     }
 
     public function boot(): void
     {
+        $this->registerPushBuffering();
+
         // response()->phordFile() / phordDownload(): file responses the front
         // sends itself under the worker backend (PhordFileResponse, #46).
         if (! ResponseFactory::hasMacro('phordFile')) {
@@ -68,6 +76,34 @@ class PhordServiceProvider extends ServiceProvider
         // `\BeamSupervisor::start(...)` without a `use` (matches the brief's shape).
         if (! class_exists('BeamSupervisor', false)) {
             AliasLoader::getInstance()->alias('BeamSupervisor', BeamSupervisorFacade::class);
+        }
+    }
+
+    /**
+     * Batched queue pushes (issue #74): every HTTP request is a PushBuffer
+     * scope (BufferQueuePushes, outermost global middleware; it only collects
+     * for connections with `batch_pushes` on), and the buffer is checked after
+     * each Octane request as a safety net (a scope always empties itself).
+     */
+    private function registerPushBuffering(): void
+    {
+        $prepend = static function ($kernel): void {
+            if (method_exists($kernel, 'prependMiddleware')) {
+                $kernel->prependMiddleware(BufferQueuePushes::class);
+            }
+        };
+
+        if ($this->app->resolved(HttpKernel::class)) {
+            $prepend($this->app->make(HttpKernel::class));
+        } else {
+            $this->app->afterResolving(HttpKernel::class, $prepend);
+        }
+
+        if (class_exists(RequestTerminated::class)) {
+            $this->app->make('events')->listen(
+                RequestTerminated::class,
+                fn () => $this->app->make('phord')->pushBuffer()->reset()
+            );
         }
     }
 }

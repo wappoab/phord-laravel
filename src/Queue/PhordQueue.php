@@ -13,6 +13,12 @@ use Phord\Queue\Client;
  *
  * pop() returns null: Elixir owns the execution loop (it pushes jobs to the
  * dedicated queue-worker), so Laravel's `queue:work` is never run.
+ *
+ * Batched pushes (issue #74, docs/design-records/queue-postgres.md §4b): with
+ * `batch_pushes` on, push()/later() during an HTTP request are collected and
+ * sent in one `queue.push_batch` call when the request's response is built
+ * (pushes while a queue job runs stay immediate). bulk() always sends its jobs in one call. A collected push
+ * returns null and its JobQueued event fires at the flush, with the real id.
  */
 class PhordQueue extends Queue implements QueueContract
 {
@@ -28,8 +34,13 @@ class PhordQueue extends Queue implements QueueContract
      * on the base Queue property that enqueueUsing() consults — exactly as
      * Laravel's DatabaseQueue/RedisQueue take it (issue #38).
      */
-    public function __construct(private Client $client, private string $default = 'default', $dispatchAfterCommit = false)
-    {
+    public function __construct(
+        private Client $client,
+        private string $default = 'default',
+        $dispatchAfterCommit = false,
+        private ?PushBuffer $buffer = null,
+        private bool $batchPushes = false,
+    ) {
         $this->dispatchAfterCommit = $dispatchAfterCommit;
     }
 
@@ -67,32 +78,98 @@ class PhordQueue extends Queue implements QueueContract
         // and raises JobQueueing/JobQueued. Filters are read off the job OBJECT
         // here (they're not in the payload) and threaded through pushRaw's
         // options to the BEAM alongside it.
-        return $this->enqueueUsing(
+        return $this->idOrNull($this->enqueueUsing(
             $job,
             $this->createPayload($job, $this->getQueue($queue), $data),
             $queue,
             null,
-            fn ($payload, $queue) => $this->pushRaw(
+            fn ($payload, $queue) => $this->send(
                 $payload,
                 $queue,
                 ['phord_filters' => $this->phordFiltersFor($job)]
             )
-        );
+        ));
     }
 
+    /**
+     * Push a built payload at once (never collected: a direct pushRaw() caller
+     * gets the id back, as before).
+     */
     public function pushRaw($payload, $queue = null, array $options = [])
+    {
+        return $this->client->push(...$this->pushArguments($payload, $queue, $options));
+    }
+
+    /**
+     * The push behind push()/later(), after enqueueUsing() raised JobQueueing
+     * (and waited for the commit, for an after_commit job): collected into the
+     * PushBuffer when a scope collects this connection's pushes, else pushed at
+     * once. A collected push returns its PendingPush, which
+     * raiseJobQueuedEvent() recognises.
+     */
+    protected function send($payload, $queue, array $options): mixed
+    {
+        if ($this->buffer?->collects($this->batchPushes)) {
+            return $this->buffer->add(
+                $this->client,
+                Client::pushParams(...$this->pushArguments($payload, $queue, $options))
+            );
+        }
+
+        return $this->pushRaw($payload, $queue, $options);
+    }
+
+    /**
+     * Laravel raises JobQueued right after the push callback, with what it
+     * returned as the job id. For a collected push that is a PendingPush, and
+     * the id does not exist yet: the event is held and fired by the flush, with
+     * the real id, once the job is stored. A push that never gets stored (the
+     * flush failed) gets no JobQueued — as when a direct push throws.
+     */
+    protected function raiseJobQueuedEvent(...$args)
+    {
+        // ($queue, $jobId, $job, $payload, $delay) since Laravel 11.x; older
+        // 11.0 releases pass no $queue. Variadic keeps the override compatible
+        // with both, and the id is found by position.
+        $idAt = count($args) >= 5 ? 1 : 0;
+        $jobId = $args[$idAt] ?? null;
+
+        if ($jobId instanceof PendingPush) {
+            $jobId->onPushed(function (string $id) use ($args, $idAt) {
+                $args[$idAt] = $id;
+                parent::raiseJobQueuedEvent(...$args);
+            });
+
+            return;
+        }
+
+        parent::raiseJobQueuedEvent(...$args);
+    }
+
+    /**
+     * Client::push() arguments for a built payload.
+     *
+     * @return array{0: string, 1: string, 2: int, 3: int|null, 4: array, 5: array|null, 6: string|null}
+     */
+    private function pushArguments($payload, $queue, array $options): array
     {
         $retry = $this->retryConfigFromPayload($payload);
 
-        return $this->client->push(
+        return [
             $payload,
             $this->getQueue($queue),
             (int) ($options['delay'] ?? 0),
             $retry['max_attempts'],
             $retry,
             $options['phord_filters'] ?? null,
-            $this->jobClassFromPayload($payload)
-        );
+            $this->jobClassFromPayload($payload),
+        ];
+    }
+
+    /** A collected push has no id yet: its caller gets null. */
+    private function idOrNull(mixed $result): mixed
+    {
+        return $result instanceof PendingPush ? null : $result;
     }
 
     public function later($delay, $job, $data = '', $queue = null)
@@ -102,12 +179,12 @@ class PhordQueue extends Queue implements QueueContract
         // $delay goes to createPayload() as in Laravel's DatabaseQueue/RedisQueue,
         // which stamps payload['delay'] (seconds): Job::backoff()'s fallback
         // when the job has no $backoff (see retryConfigFromPayload).
-        return $this->enqueueUsing(
+        return $this->idOrNull($this->enqueueUsing(
             $job,
             $this->createPayload($job, $this->getQueue($queue), $data, $delay),
             $queue,
             $delay,
-            fn ($payload, $queue, $delay) => $this->pushRaw(
+            fn ($payload, $queue, $delay) => $this->send(
                 $payload,
                 $queue,
                 [
@@ -115,7 +192,7 @@ class PhordQueue extends Queue implements QueueContract
                     'phord_filters' => $this->phordFiltersFor($job),
                 ]
             )
-        );
+        ));
     }
 
     /**
@@ -124,18 +201,51 @@ class PhordQueue extends Queue implements QueueContract
      * like Laravel's RedisQueue::bulk(), a job with a delay goes through later()
      * instead (issue #70). Both paths go through enqueueUsing(), so after_commit
      * and the JobQueueing/JobQueued events apply per job, as for a single dispatch.
+     *
+     * The jobs are sent in ONE `queue.push_batch` call when the loop ends
+     * (issue #74), whether or not the connection batches pushes: bulk()
+     * returns nothing, so no caller waits for an id, and a failure is still
+     * thrown from bulk(). Up to PushBuffer::MAX_BATCH (500) jobs that is all
+     * or nothing — a failed call, or an exception while building a job's
+     * payload, stores none (before, the jobs up to the failing one were) —
+     * except after_commit jobs inside a transaction: those registered before
+     * a throw are still pushed at commit if the caller catches and commits;
+     * a bigger bulk is atomic per chunk of 500 only. Against a runtime that
+     * predates queue.push_batch it falls back to one push per job. JobQueueing fires per job
+     * during the loop, JobQueued for every job after the call. Even inside a
+     * scope that collects this connection's pushes the bulk is sent when
+     * bulk() returns, not with the enclosing scope: Batch::add() calls bulk()
+     * inside a DB transaction that also bumps the batch's total_jobs, and a
+     * push failure must roll that back. after_commit jobs inside a transaction
+     * are pushed at commit, as before.
      */
     public function bulk($jobs, $data = '', $queue = null)
     {
-        foreach ((array) $jobs as $job) {
-            $delay = $this->bulkJobDelay($job);
+        $loop = function () use ($jobs, $data, $queue) {
+            foreach ((array) $jobs as $job) {
+                $delay = $this->bulkJobDelay($job);
 
-            if (isset($delay)) {
-                $this->later($delay, $job, $data, $queue);
-            } else {
-                $this->push($job, $data, $queue);
+                if (isset($delay)) {
+                    $this->later($delay, $job, $data, $queue);
+                } else {
+                    $this->push($job, $data, $queue);
+                }
             }
+        };
+
+        if ($this->buffer === null) {
+            $loop();
+
+            return;
         }
+
+        $this->buffer->scope($loop, all: true);
+    }
+
+    /** Does this connection collect pushes in a PushBuffer scope? */
+    public function batchesPushes(): bool
+    {
+        return $this->batchPushes;
     }
 
     /**

@@ -98,6 +98,8 @@ class WorkerRuntime
 
             self::resetScope($resetScope);
             [$outcome, $error, $releaseDelay, $errorClass] = self::execute($app, $job);
+            // Safety net: bulk() scopes inside the job have emptied themselves.
+            self::pushBuffer($app)->reset();
             // Drain is honored by Elixir; the signal exists in the protocol but
             // nothing triggers draining from the PHP side yet → always "ready".
             $connection->writeResult($job['job_id'], $outcome, $error, $releaseDelay, 'ready', $errorClass);
@@ -128,6 +130,14 @@ class WorkerRuntime
         try {
             self::dispatch($app, new JobProcessing('phord', $phordJob));
 
+            // Deliberately NOT a PushBuffer scope (issue #74): pushes made
+            // while a job runs go at once, even on a `batch_pushes`
+            // connection. CallQueuedHandler does its success bookkeeping
+            // inside fire() — unique lock released, chain continuation
+            // dispatched, Bus batch recordSuccessfulJob/then/finally — so a
+            // flush after fire() could fail after the job was already
+            // recorded as succeeded, and the retry would double-count it. A
+            // direct push that fails throws inside handle(), before any of it.
             $phordJob->fire();
 
             // Fires for every non-throwing outcome, including manual fail() and
@@ -163,6 +173,11 @@ class WorkerRuntime
         } finally {
             self::dispatch($app, new JobAttempted('phord', $phordJob, $exceptionOccurred));
         }
+    }
+
+    private static function pushBuffer($app): PushBuffer
+    {
+        return $app->make('phord')->pushBuffer();
     }
 
     /**
