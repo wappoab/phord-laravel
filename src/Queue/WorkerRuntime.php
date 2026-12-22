@@ -8,7 +8,12 @@ use Illuminate\Queue\Events\JobAttempted;
 use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\MaxAttemptsExceededException;
+use Illuminate\Queue\TimeoutExceededException;
+use Illuminate\Queue\Worker;
+use Illuminate\Support\Facades\Facade;
 use Phord\Queue\WorkerConnection;
+use ReflectionProperty;
 use Throwable;
 
 /**
@@ -17,8 +22,15 @@ use Throwable;
  * runs `queue:work`; this just executes what it's given via Laravel's own job
  * execution path (PhordJob::fire → CallQueuedHandler).
  *
- * State isolation between jobs (Octane-style flush) is OUT of scope for this
- * spike: boot once, run jobs sequentially.
+ * Between jobs it resets exactly what `queue:work` resets, by running Laravel's
+ * own `$resetScope` closure (see resolveResetScope()): scoped container
+ * instances, resolved facades, log context, per-connection query-duration
+ * tracking and the peak-memory counter. Statics and singletons
+ * are NOT reset, just as under `queue:work`; Octane's per-request `flush` list
+ * and listeners are deliberately not applied either — the reference runtime for
+ * a queued job is `queue:work`, not Octane. Apps reset their own job state with
+ * Laravel's standard hooks (Queue::before / JobProcessing). See
+ * docs/design-records/queue-retry-semantics.md §11.
  *
  * It DOES dispatch Laravel's queue lifecycle events around each job
  * (JobProcessing / JobProcessed / JobExceptionOccurred / JobAttempted), because
@@ -29,6 +41,18 @@ use Throwable;
  */
 class WorkerRuntime
 {
+    /**
+     * The most recent run, as [jobId, ?Throwable it threw], kept until the next
+     * one. A `fail` instruction for that same job is its immediate follow-up:
+     * it hands failed() / JobFailed the ORIGINAL exception — exactly what
+     * Illuminate\Queue\Worker::failJob passes on the exception path — and runs
+     * in that job's scope. Any other fail instruction (a crashed/timed-out
+     * worker's job, a lease the sweep expired) gets a per-job reset first.
+     *
+     * @var array{0: string, 1: Throwable|null}|null
+     */
+    private static ?array $lastRun = null;
+
     public static function run(string $basePath, string $socketPath): void
     {
         try {
@@ -47,10 +71,32 @@ class WorkerRuntime
             exit(1);
         }
 
-        $connection->sendReady();
+        $resetScope = self::resolveResetScope($app);
+
+        // "fail": this runtime understands Elixir's terminal-failure instruction
+        // (see failJob below); Elixir never sends one to a worker that didn't say so.
+        $connection->sendReady(['fail']);
         fwrite(STDERR, "Phord queue worker booted\n");
 
         while (($job = $connection->readJob()) !== null) {
+            // A fail instruction belongs to the job that just ran (or to one
+            // whose worker died), not a new one: handle it BEFORE the per-job
+            // reset, so failed()/JobFailed see that job's scope and log context
+            // and its retained exception — as in Worker::process, where failJob()
+            // runs inside the same job's processing, before the next resetScope.
+            if ($job['action'] === 'fail') {
+                if ((self::$lastRun[0] ?? null) !== $job['job_id']) {
+                    // Not the follow-up of the run just before: give it a clean
+                    // scope, as for any job.
+                    self::resetScope($resetScope);
+                }
+
+                $connection->writeFailResult($job['job_id'], self::failJob($app, $job), 'ready');
+
+                continue;
+            }
+
+            self::resetScope($resetScope);
             [$outcome, $error, $releaseDelay, $errorClass] = self::execute($app, $job);
             // Drain is honored by Elixir; the signal exists in the protocol but
             // nothing triggers draining from the PHP side yet → always "ready".
@@ -77,6 +123,7 @@ class WorkerRuntime
     {
         $phordJob = new PhordJob($app, 'phord', $job['queue'], $job['job_id'], $job['payload'], $job['attempts'] ?? 1);
         $exceptionOccurred = false;
+        self::$lastRun = [$job['job_id'], null];
 
         try {
             self::dispatch($app, new JobProcessing('phord', $phordJob));
@@ -99,12 +146,150 @@ class WorkerRuntime
             return ['success', null, null, null];
         } catch (Throwable $e) {
             $exceptionOccurred = true;
+            self::$lastRun = [$job['job_id'], $e];
 
             self::dispatch($app, new JobExceptionOccurred('phord', $phordJob, $e));
+
+            // fail() then throw (Laravel's FailOnException middleware, or
+            // `$this->fail($e); throw $e;`): the job already failed in-run —
+            // failed() and JobFailed have fired. Report "failed" so Elixir
+            // fails it now without retrying and without a second fail(), like
+            // Worker::handleJobException's `if (! $job->hasFailed())` guard.
+            if ($phordJob->hasFailed()) {
+                return ['failed', $phordJob->failError() ?? $e->getMessage(), null, $phordJob->failErrorClass() ?? $e::class];
+            }
 
             return ['exception', $e->getMessage(), null, $e::class];
         } finally {
             self::dispatch($app, new JobAttempted('phord', $phordJob, $exceptionOccurred));
+        }
+    }
+
+    /**
+     * The per-job reset `queue:work` runs: the `$resetScope` closure Laravel's
+     * QueueServiceProvider::registerWorker() hands Illuminate\Queue\Worker, which
+     * `daemon()` calls before every job it pulls. We reuse Laravel's OWN closure
+     * (read off the `queue.worker` singleton, whose construction has no side
+     * effects) so the reset follows whatever the installed Laravel version does.
+     * Only if that is unavailable do we fall back to fallbackResetScope().
+     */
+    private static function resolveResetScope($app): callable
+    {
+        try {
+            // Reflection, not Closure::call — closures made in a static method
+            // are static and can't be rebound to $worker.
+            $worker = $app->make('queue.worker');
+            $closure = property_exists($worker, 'resetScope')
+                ? (new ReflectionProperty($worker, 'resetScope'))->getValue($worker)
+                : null;
+
+            if (is_callable($closure)) {
+                return $closure;
+            }
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Phord queue worker: using built-in per-job reset (' . $e->getMessage() . ")\n");
+        }
+
+        return fn () => self::fallbackResetScope($app);
+    }
+
+    /**
+     * Copy of QueueServiceProvider's `$resetScope` closure as of Laravel 13.48
+     * (the 13.16 closure plus the opt-in sticky-connection flush). Keep in step
+     * with Laravel; it only runs when the real closure can't be obtained.
+     */
+    private static function fallbackResetScope($app): void
+    {
+        $log = $app['log'];
+
+        if (method_exists($log, 'flushSharedContext')) {
+            $log->flushSharedContext();
+        }
+
+        if (method_exists($log, 'withoutContext')) {
+            $log->withoutContext();
+        }
+
+        if (method_exists($app['db'], 'getConnections')) {
+            $flushSticky = property_exists(Worker::class, 'flushStickyConnections')
+                && Worker::$flushStickyConnections;
+
+            foreach ($app['db']->getConnections() as $connection) {
+                $connection->resetTotalQueryDuration();
+                $connection->allowQueryDurationHandlersToRunAgain();
+
+                if ($flushSticky) {
+                    $connection->forgetRecordModificationState();
+                }
+            }
+        }
+
+        $app->forgetScopedInstances();
+
+        Facade::clearResolvedInstances();
+
+        memory_reset_peak_usage();
+    }
+
+    /**
+     * Run the per-job reset before a job, at the point `daemon()` runs it, so
+     * even scoped instances resolved during boot don't reach the first job.
+     *
+     * A throw is logged and swallowed: the job has already been handed over by
+     * readJob(), so letting it escape would kill the process mid-attempt (spending
+     * the attempt), and a persistent failure would crash-loop the worker.
+     */
+    private static function resetScope(callable $resetScope): void
+    {
+        try {
+            $resetScope();
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Phord queue worker: per-job reset failed: ' . $e->getMessage() . "\n");
+        }
+    }
+
+    /**
+     * Elixir decided this job is TERMINALLY failed — its tries / maxExceptions /
+     * retryUntil are exhausted, it timed out, or its worker died — so do what
+     * Illuminate\Queue\Worker::failJob does: `$job->fail($e)`, which runs the
+     * job's failed() callback and dispatches JobFailed (in a finally). The job
+     * itself is NOT run. Returns the message of anything that threw, else null.
+     *
+     * `$e` mirrors what Laravel's Worker would pass on the same path
+     * (docs/design-records/queue-retry-semantics.md §12):
+     *   - "exception" → the original exception from the run just before (or,
+     *                   if this process didn't run it, a RemoteJobException
+     *                   carrying the recorded message and class)
+     *   - "timeout"   → TimeoutExceededException
+     *   - otherwise   → MaxAttemptsExceededException (release path exhausted,
+     *                   worker crashed, lease expired)
+     *
+     * Elixir delivers this at most once and never retries it, so a throwing
+     * failed() callback or listener is reported, not looped on.
+     */
+    private static function failJob($app, array $job): ?string
+    {
+        $phordJob = new PhordJob($app, 'phord', $job['queue'], $job['job_id'], $job['payload'], $job['attempts'] ?? 1);
+        [$lastJobId, $lastException] = self::$lastRun ?? [null, null];
+        self::$lastRun = null;
+
+        try {
+            $e = match (true) {
+                $job['reason'] === 'exception' && $lastJobId === $job['job_id'] && $lastException !== null => $lastException,
+                // The original object is gone (not this process's last run):
+                // rebuild one carrying the message and class Elixir recorded.
+                $job['reason'] === 'exception' => RemoteJobException::from($job['error'], $job['error_class']),
+                $job['reason'] === 'timeout' => TimeoutExceededException::forJob($phordJob),
+                default => MaxAttemptsExceededException::forJob($phordJob),
+            };
+
+            $phordJob->fail($e);
+
+            return null;
+        } catch (Throwable $t) {
+            fwrite(STDERR, 'Phord queue worker: failing job ' . $job['job_id'] . ' threw: ' . $t->getMessage() . "\n");
+
+            return $t->getMessage();
         }
     }
 
@@ -120,8 +305,9 @@ class WorkerRuntime
      * of an already-committed job is not.
      *
      * JobFailed is absent on purpose: Illuminate\Queue\Jobs\Job::fail() dispatches
-     * it itself (in a finally), so the manual-fail path already fires it and
-     * doing so here would double it.
+     * it itself (in a finally) — in-run for a manual fail(), and from failJob()
+     * for an Elixir-decided terminal failure — so dispatching it here would
+     * double it.
      */
     private static function dispatch($app, object $event): void
     {

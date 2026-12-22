@@ -5,6 +5,7 @@ namespace Phord\Laravel\Octane;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Laravel\Octane\Contracts\Client;
+use Laravel\Octane\Octane;
 use Laravel\Octane\OctaneResponse;
 use Laravel\Octane\RequestContext;
 use Phord\Laravel\Http\PhordFileResponse;
@@ -161,9 +162,7 @@ class PhordClient implements Client
             // This supports FINITE downloads/streams; open-ended streaming (SSE,
             // response()->eventStream) is NOT supported by the one-request /
             // one-response framing model and would block here. (Documented limit.)
-            ob_start();
-            $response->sendContent();
-            $content = ob_get_clean() ?: '';
+            $content = self::bufferContent($response);
         } else {
             $content = $response->getContent();
 
@@ -174,6 +173,41 @@ class PhordClient implements Client
         }
 
         $this->connection->writeResponse($response->getStatusCode(), $response->headers->all(), $content);
+    }
+
+    /**
+     * Run the response's sendContent() into an output buffer and return what
+     * it wrote, leaving the buffer level as it found it.
+     *
+     * The callback is app code and may close our buffer (ob_end_clean) or open
+     * its own and not close it, before returning or throwing. So unwind to the
+     * level recorded before ob_start() rather than assume the top buffer is
+     * ours: closing a buffer that is not there raises a notice, which Laravel
+     * turns into an ErrorException that would replace the real exception, and
+     * a buffer left open would swallow the worker's later output.
+     */
+    private static function bufferContent(Response $response): string
+    {
+        $level = ob_get_level();
+        ob_start();
+
+        try {
+            $response->sendContent();
+        } catch (Throwable $e) {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
+
+            throw $e;
+        }
+
+        // Buffers the callback left open hold output it wrote: fold them into
+        // ours. If it closed ours, what it wrote went past us; nothing is left.
+        while (ob_get_level() > $level + 1) {
+            ob_end_flush();
+        }
+
+        return ob_get_level() > $level ? (string) ob_get_clean() : '';
     }
 
     /**
@@ -199,10 +233,46 @@ class PhordClient implements Client
     }
 
     /**
-     * Report an unhandled error as a 500 response.
+     * Answer a request whose exception escaped the app with a 500.
+     *
+     * Octane's Worker::handle calls this for a throwable that Laravel's
+     * exception handler never saw (or that it threw itself) while no response
+     * has been sent yet: an exception from a RequestReceived listener, from the
+     * exception handler's own rendering, or from respond() — a streamed or file
+     * response whose callback throws while its body is produced. Exceptions
+     * after the response is written (terminate(), RequestTerminated) don't get
+     * here: the client already has its answer.
+     *
+     * The body is what Octane's own clients send: the full exception in debug
+     * mode and a bare message otherwise, so a production 500 does not leak SQL,
+     * paths or request values. The exception also goes to STDERR, which Phord
+     * logs as "[php worker] ...", so the cause is not lost whatever the app's
+     * log channel; Octane reports it through the app's exception handler too
+     * (WorkerErrorOccurred → ReportException).
      */
     public function error(Throwable $e, Application $app, Request $request, RequestContext $context): void
     {
-        $this->connection->writeResponse(500, ['content-type' => ['text/plain']], 'Internal Server Error: ' . $e->getMessage());
+        Octane::writeError(sprintf(
+            'Phord worker: unhandled %s answered with 500 (%s %s): %s in %s:%d',
+            $e::class,
+            $request->getMethod(),
+            $request->getPathInfo(),
+            $e->getMessage(),
+            $e->getFile(),
+            $e->getLine(),
+        ));
+
+        // Fail closed: if the config itself is what broke, show nothing.
+        try {
+            $debug = (bool) $app->make('config')->get('app.debug');
+        } catch (Throwable) {
+            $debug = false;
+        }
+
+        $this->connection->writeResponse(
+            500,
+            ['content-type' => ['text/plain; charset=UTF-8']],
+            Octane::formatExceptionForClient($e, $debug),
+        );
     }
 }

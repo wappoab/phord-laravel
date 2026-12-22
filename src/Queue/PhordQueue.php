@@ -23,7 +23,15 @@ class PhordQueue extends Queue implements QueueContract
     private const FILTERS_MAX_KEYS = 32;
     private const FILTERS_MAX_VALUE_BYTES = 256;
 
-    public function __construct(private Client $client, private string $default = 'default') {}
+    /**
+     * `$dispatchAfterCommit` is the connection's `after_commit` setting, stored
+     * on the base Queue property that enqueueUsing() consults — exactly as
+     * Laravel's DatabaseQueue/RedisQueue take it (issue #38).
+     */
+    public function __construct(private Client $client, private string $default = 'default', $dispatchAfterCommit = false)
+    {
+        $this->dispatchAfterCommit = $dispatchAfterCommit;
+    }
 
     public function size($queue = null)
     {
@@ -53,12 +61,22 @@ class PhordQueue extends Queue implements QueueContract
 
     public function push($job, $data = '', $queue = null)
     {
-        // Filters are read off the job OBJECT here (they're not in the payload),
-        // and threaded through pushRaw's options to the BEAM alongside it.
-        return $this->pushRaw(
+        // Through enqueueUsing(), like Laravel's own queues: it defers the push
+        // until the open DB transaction commits (and drops it on rollback) when
+        // the connection's after_commit or the job's afterCommit asks for it,
+        // and raises JobQueueing/JobQueued. Filters are read off the job OBJECT
+        // here (they're not in the payload) and threaded through pushRaw's
+        // options to the BEAM alongside it.
+        return $this->enqueueUsing(
+            $job,
             $this->createPayload($job, $this->getQueue($queue), $data),
             $queue,
-            ['phord_filters' => $this->phordFiltersFor($job)]
+            null,
+            fn ($payload, $queue) => $this->pushRaw(
+                $payload,
+                $queue,
+                ['phord_filters' => $this->phordFiltersFor($job)]
+            )
         );
     }
 
@@ -79,14 +97,25 @@ class PhordQueue extends Queue implements QueueContract
 
     public function later($delay, $job, $data = '', $queue = null)
     {
-        // Real delay now: seconds until the job becomes runnable (available_at).
-        return $this->pushRaw(
+        // Real delay now: seconds until the job becomes runnable (available_at),
+        // measured when the push happens. Deferred past commit like push().
+        // Unlike Laravel's DatabaseQueue/RedisQueue, $delay is NOT passed to
+        // createPayload(), so payload['delay'] (Job::backoff()'s fallback) is
+        // not stamped: a known divergence, documented in
+        // docs/design-records/queue-retry-semantics.md.
+        return $this->enqueueUsing(
+            $job,
             $this->createPayload($job, $this->getQueue($queue), $data),
             $queue,
-            [
-                'delay' => $this->secondsUntil($delay),
-                'phord_filters' => $this->phordFiltersFor($job),
-            ]
+            $delay,
+            fn ($payload, $queue, $delay) => $this->pushRaw(
+                $payload,
+                $queue,
+                [
+                    'delay' => $this->secondsUntil($delay),
+                    'phord_filters' => $this->phordFiltersFor($job),
+                ]
+            )
         );
     }
 
